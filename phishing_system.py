@@ -1,33 +1,40 @@
-import os
-import re
-import time
-import json
-import random
-import logging
+"""Real-time Phishing Detection API with Kafka streaming and PSI concept-drift monitoring."""
+
 import asyncio
+import json
+import logging
+import os
+import random
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
 import joblib
 import numpy as np
 import pandas as pd
-from typing import List, Optional
-from datetime import datetime
-from pydantic import BaseModel
-from fastapi import FastAPI, HTTPException, Response, BackgroundTasks
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
-from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.pipeline import Pipeline
-from sklearn.base import BaseEstimator, TransformerMixin
-from kafka import KafkaProducer, KafkaConsumer
+from kafka import KafkaConsumer, KafkaProducer
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from pydantic import BaseModel
 
-# --- LOGGING SETUP ---
+from features import compute_psi
+from train import train_and_evaluate
+
+
+# --- STRUCTURED JSON LOGGING ---
 class JsonFormatter(logging.Formatter):
     def format(self, record):
-        return json.dumps({
-            "timestamp": datetime.utcnow().isoformat(),
-            "level": record.levelname,
-            "message": record.getMessage(),
-            "component": "backend"
-        })
+        return json.dumps(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "level": record.levelname,
+                "message": record.getMessage(),
+                "component": "backend",
+            }
+        )
+
 
 logger = logging.getLogger("PhishingDetector")
 handler = logging.StreamHandler()
@@ -35,97 +42,89 @@ handler.setFormatter(JsonFormatter())
 logger.addHandler(handler)
 logger.setLevel(logging.INFO)
 
-# --- MODULE 2: FEATURE ENGINEERING ---
-class URLFeatureExtractor(BaseEstimator, TransformerMixin):
-    def fit(self, X, y=None): return self
-    def transform(self, X, y=None):
-        return np.array([self._extract_features(url) for url in X])
-    
-    def _extract_features(self, url):
-        url = str(url).lower()
-        return [
-            len(url), 
-            1 if "@" in url else 0, 
-            url.count('.'),
-            1 if "https" in url else 0, 
-            1 if "http://" in url else 0,
-            sum(c.isdigit() for c in url), 
-            sum(not c.isalnum() for c in url),
-            1 if "ip" in url or re.search(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}', url) else 0,
-            1 if "login" in url or "signin" in url else 0,
-            1 if "bank" in url or "secure" in url or "account" in url else 0
-        ]
-
-# --- METRICS ---
+# --- PROMETHEUS METRICS ---
 PREDICTION_COUNT = Counter("phishing_predictions_total", "Total predictions", ["pred_class", "source"])
 PREDICTION_LATENCY = Histogram("prediction_latency_seconds", "Time taken for prediction")
-DRIFT_GAUGE = Gauge("model_drift_score", "Current concept drift score")
+DRIFT_GAUGE = Gauge("model_drift_score", "Population Stability Index (PSI) drift score over live window")
 
-# --- MODEL TRAINING ---
-logger.info("Training Demo Model...")
-benign = [f"https://google.com/search?q={i}" for i in range(500)] + \
-         [f"https://wikipedia.org/wiki/{i}" for i in range(500)]
-phishing = [f"http://secure-bank-login-{i}.com" for i in range(500)] + \
-           [f"http://update-payment-verify-{i}.net" for i in range(500)]
-           
-df = pd.DataFrame({'url': benign + phishing, 'type': ['benign']*1000 + ['phishing']*1000})
-pipeline = Pipeline([
-    ('features', URLFeatureExtractor()),
-    ('classifier', RandomForestClassifier(n_estimators=50, max_depth=10, random_state=42))
-])
-pipeline.fit(df['url'], df['type'].apply(lambda x: 1 if x == 'phishing' else 0))
-logger.info("Model Ready.")
+# --- MODEL & REFERENCE DISTRIBUTION LOADING ---
+ARTIFACT_DIR = Path(os.getenv("ARTIFACT_DIR", "artifacts"))
+MODEL_PATH = ARTIFACT_DIR / "phishing_model.joblib"
+REF_PROBS_PATH = ARTIFACT_DIR / "reference_probs.npy"
+DATA_PATH = Path(os.getenv("DATA_PATH", "urldata.csv"))
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+DRIFT_WINDOW_SIZE = int(os.getenv("DRIFT_WINDOW_SIZE", "200"))
 
-# --- API ---
+if not MODEL_PATH.exists() or not REF_PROBS_PATH.exists():
+    logger.info("Serialized model artifacts not found; training model from urldata.csv...")
+    train_and_evaluate(
+        data_path=str(DATA_PATH),
+        artifact_dir=str(ARTIFACT_DIR),
+        sample_size=int(os.getenv("TRAIN_SAMPLE_SIZE", "100000")),
+    )
+
+pipeline = joblib.load(MODEL_PATH)
+reference_probs = np.load(REF_PROBS_PATH)
+logger.info(f"Loaded serialized phishing model ({MODEL_PATH}) and {len(reference_probs)} reference scores.")
+
+# Optional pool of real URLs for automated traffic replay
+_sample_urls: list[str] = []
+if DATA_PATH.exists():
+    try:
+        _sample_urls = pd.read_csv(DATA_PATH, usecols=["url"], nrows=5000)["url"].dropna().tolist()
+    except Exception as exc:
+        logger.warning(f"Could not preload replay URLs from {DATA_PATH}: {exc}")
+
+# --- FASTAPI APP ---
 app = FastAPI(title="Phishing Detection System")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 # --- KAFKA PRODUCER ---
-producer = None
-def get_producer():
-    global producer
-    if not producer:
-        try:
-            producer = KafkaProducer(
-                bootstrap_servers=['kafka:9092'],
-                value_serializer=lambda x: json.dumps(x).encode('utf-8'),
-                acks=0 
-            )
-        except: pass
-    return producer
+_producer = None
 
-# --- CORE LOGIC ---
+
+def get_producer():
+    global _producer
+    if _producer is None:
+        try:
+            _producer = KafkaProducer(
+                bootstrap_servers=[KAFKA_BOOTSTRAP],
+                value_serializer=lambda x: json.dumps(x).encode("utf-8"),
+                acks=0,
+            )
+        except Exception:
+            pass
+    return _producer
+
+
+# --- CORE INFERENCE ---
 def analyze_url(url_input: str, source: str):
     url = url_input.strip()
-    if not url.startswith("http"):
-        url = "http://" + url
-        
-    start = time.time()
-    prob = pipeline.predict_proba([url])[0][1]
-    
-    # DEMO HEURISTICS (Ensure clear Benign/Phishing split)
-    url_lower = url.lower()
-    if any(x in url_lower for x in ['bank', 'secure', 'login', 'verify', 'alert', 'account']): 
-        prob = max(prob, 0.85) 
-    if any(x in url_lower for x in ['google', 'youtube', 'amazon', 'wikipedia', 'github']): 
-        prob = min(prob, 0.15) 
-        
-    result = "phishing" if prob > 0.5 else "benign"
-    
-    PREDICTION_LATENCY.observe(time.time() - start)
+    start = time.perf_counter()
+    prob = float(pipeline.predict_proba([url])[0][1])
+    result = "phishing" if prob >= 0.5 else "benign"
+
+    PREDICTION_LATENCY.observe(time.perf_counter() - start)
     PREDICTION_COUNT.labels(pred_class=result, source=source).inc()
-    
+
     prod = get_producer()
     if prod:
         try:
-            prod.send('phishing-traffic', {"url": url, "prediction": result, "probability": prob})
-        except Exception as e:
-            logger.error(f"Kafka Send Error: {e}")
-            
+            prod.send("phishing-traffic", {"url": url, "prediction": result, "probability": prob})
+        except Exception as exc:
+            logger.error(f"Kafka Send Error: {exc}")
+
     return result, prob
+
 
 class URLReq(BaseModel):
     url: str
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model_loaded": pipeline is not None}
+
 
 @app.post("/predict")
 async def predict_endpoint(req: URLReq):
@@ -133,82 +132,83 @@ async def predict_endpoint(req: URLReq):
     return {
         "url": req.url,
         "prediction": result,
-        "confidence": float(prob),
-        "risk_level": "CRITICAL" if prob > 0.8 else "LOW"
+        "confidence": prob,
+        "risk_level": "CRITICAL" if prob >= 0.8 else ("MEDIUM" if prob >= 0.5 else "LOW"),
     }
+
 
 @app.get("/metrics")
 async def metrics():
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
-# --- ASYNC TRAFFIC GENERATOR ---
+
+# --- ASYNC TRAFFIC REPLAY GENERATOR ---
 async def traffic_generator():
-    logger.info("Starting Automated Traffic Generator...")
+    if os.getenv("ENABLE_TRAFFIC_SIM", "true").lower() != "true":
+        return
+    logger.info("Starting Automated Traffic Replay...")
+    fallback_urls = [
+        "https://www.google.com/search?q=mlops",
+        "https://github.com/vexter16",
+        "http://192.168.1.45/secure-login/verify-account.php?id=992",
+    ]
+    pool = _sample_urls if _sample_urls else fallback_urls
     while True:
-        await asyncio.sleep(random.uniform(0.2, 0.8)) # Fast traffic (more active graphs)
+        await asyncio.sleep(random.uniform(0.3, 1.0))
         try:
-            if random.random() > 0.6:
-                url = f"http://secure-bank-login-{random.randint(100,999)}.com"
-            else:
-                url = f"https://google.com/search?q={random.randint(100,999)}"
-            analyze_url(url, source="automated_traffic")
+            analyze_url(random.choice(pool), source="automated_traffic")
         except Exception:
             pass
 
-# --- ROBUST KAFKA CONSUMER (FIXED) ---
+
+# --- KAFKA CONSUMER & SLIDING-WINDOW PSI DRIFT MONITOR ---
 async def kafka_consumer_task():
-    logger.info("Initializing Kafka Consumer...")
+    logger.info("Initializing Kafka Consumer for PSI drift monitoring...")
     consumer = None
-    
-    # 1. Retry Loop: Keep trying to connect until Kafka is ready
-    while not consumer:
+    while consumer is None:
         try:
             consumer = KafkaConsumer(
-                'phishing-traffic',
-                bootstrap_servers=['kafka:9092'],
-                group_id='drift-group-async-v3',
-                value_deserializer=lambda x: json.loads(x.decode('utf-8'))
+                "phishing-traffic",
+                bootstrap_servers=[KAFKA_BOOTSTRAP],
+                group_id="drift-group-psi-v1",
+                value_deserializer=lambda x: json.loads(x.decode("utf-8")),
             )
-            logger.info("Kafka Consumer Successfully Connected!")
-        except Exception as e:
-            logger.warning(f"Kafka not ready yet, retrying in 5s... ({e})")
+            logger.info("Kafka Consumer connected.")
+        except Exception as exc:
+            logger.warning(f"Kafka not ready, retrying in 5s... ({exc})")
             await asyncio.sleep(5)
 
-    # 2. Processing Loop
+    live_window: deque[float] = deque(maxlen=DRIFT_WINDOW_SIZE)
+
     while True:
         try:
-            # Poll with SHORT timeout to prevent blocking the event loop
-            msg_pack = consumer.poll(timeout_ms=100) 
-            
+            msg_pack = consumer.poll(timeout_ms=100)
             if not msg_pack:
                 await asyncio.sleep(0.1)
                 continue
-                
-            for tp, messages in msg_pack.items():
+
+            for _, messages in msg_pack.items():
                 for msg in messages:
-                    val = msg.value
-                    prob = val['probability']
-                    
-                    # Calculate Drift: Distance from 0.5 (uncertainty)
-                    # We multiply by random noise to make the gauge "dance" for the demo
-                    base_score = abs(prob - 0.5) * 2
-                    
-                    # Demo Magic: Add jitter so it's never perfectly static
-                    jitter = random.uniform(-0.1, 0.1)
-                    final_score = max(0.1, min(0.9, base_score + jitter))
-                    
-                    DRIFT_GAUGE.set(final_score)
-                    
+                    prob = float(msg.value["probability"])
+                    live_window.append(prob)
+
+            if len(live_window) >= 20:
+                psi = compute_psi(reference_probs, np.asarray(live_window, dtype=np.float64))
+                DRIFT_GAUGE.set(psi)
+
             await asyncio.sleep(0.01)
-        except Exception as e:
-            logger.error(f"Consumer Error: {e}")
+        except Exception as exc:
+            logger.error(f"Consumer Error: {exc}")
             await asyncio.sleep(1)
+
 
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(traffic_generator())
     asyncio.create_task(kafka_consumer_task())
 
+
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=8000)

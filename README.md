@@ -1,108 +1,84 @@
-🛡️ End-to-End DevSecOps Phishing Detection System
+# End-to-End DevSecOps Phishing Detection System
 
-📋 Project Overview
+A real-time, event-driven Phishing URL Detection & MLOps Observability pipeline built with **FastAPI, Apache Kafka, Scikit-Learn, Prometheus, Grafana, Docker Compose, GitHub Actions, and React**.
 
-This project is a production-ready Phishing Detection Pipeline that utilizes Machine Learning, Real-time Event Streaming, and comprehensive Observability tools. It demonstrates a full DevSecOps lifecycle, from data acquisition to streaming inference and model drift detection.
+The system extracts **16 lexical & structural URL features** (length, hostname/path breakdown, Shannon entropy, IP detection, suspicious tokens, special-character ratios), serves a trained **Random Forest** classifier over FastAPI, streams inference events through **Apache Kafka**, and monitors real-time prediction/concept drift using **Population Stability Index (PSI)** in Prometheus & Grafana.
 
-The system analyzes URLs in real-time to classify them as Benign or Phishing, utilizing a heuristic-enhanced Random Forest model.
+---
 
-🏗️ Architecture
+## Verified Model Performance (`urldata.csv`)
 
-The system follows an event-driven microservices architecture:
+Trained via `train.py` on a stratified **100,000-URL** split (`80,000` train / `20,000` held-out test) from `urldata.csv` (`450,176` total URLs; run `python train.py` without `--sample-size` to train on all 450k rows):
 
-User Interface (React): Submits URLs for scanning.
+| Metric | Held-Out Test (`n = 20,000`) |
+| :--- | :---: |
+| **Accuracy** | **99.28%** |
+| **Precision** | **99.60%** |
+| **Recall** | **97.28%** |
+| **F1-Score** | **98.43%** |
+| **ROC-AUC** | **0.9963** |
 
-API Gateway (FastAPI): Handles requests, performs inference, and produces events.
+Artifacts (`artifacts/phishing_model.joblib`, `artifacts/reference_probs.npy`, `artifacts/metrics.json`) are serialized for zero-retrain startup and used as the reference distribution for live PSI drift monitoring.
 
-Message Broker (Kafka): Decouples the API from analytical tasks for high throughput.
+---
 
-Consumer Worker (Python): Consumes Kafka streams to calculate Model Drift and analytics.
+## Architecture
 
-Observability (Prometheus & Grafana): Visualizes system health, traffic rates, and drift scores.
+```text
+React Dashboard (Vite/Tailwind)
+        │  POST /predict
+        ▼
+FastAPI Inference Gateway (phishing_system.py)
+        ├──▶ Prometheus Metrics (/metrics: latency, traffic, PSI drift)
+        └──▶ Apache Kafka Topic ("phishing-traffic")
+                    │
+                    ▼
+             Async Drift Consumer
+             (Sliding-Window PSI vs. Reference Distribution)
+                    │
+                    ▼
+             Grafana Dashboard (grafana_dashboard.json)
+```
 
-🚀 Features (The 12 Modules)
+- **Lexical Feature Pipeline (`features.py`):** 16-feature `URLFeatureExtractor` + `compute_psi()` drift estimator (`PSI < 0.10` stable, `0.10–0.25` moderate drift, `>= 0.25` significant drift).
+- **Offline Training & CI Gate (`train.py`):** Stratified train/test split, compressed `joblib` serialization, and `--min-f1` quality gate enforced in GitHub Actions (`.github/workflows/mlops.yml`).
+- **Automated Testing (`tests/test_phishing.py`):** Unit tests covering feature extraction, PSI drift sensitivity, and end-to-end training on `urldata.csv`.
 
-Module 1 & 2: Data Acquisition & Feature Engineering (Lexical URL analysis).
+---
 
-Module 3: Model Development (Random Forest Classifier).
+## Quick Start
 
-Module 4: Model Serialization (joblib).
+### 1. Run Unit Tests & Retrain Locally (Optional)
 
-Module 5: High-Performance API (FastAPI with Async support).
+```bash
+pip install -r requirements.txt pytest
+pytest tests/ -v
+python train.py --sample-size 100000 --min-f1 0.85
+```
 
-Module 6: Containerization (Docker & Docker Compose).
+### 2. Start the Full Stack (API + Kafka + Zookeeper + Prometheus + Grafana)
 
-Module 7: Monitoring (Prometheus Metrics).
-
-Module 8: Interactive Dashboard (React + Tailwind CSS).
-
-Module 9: CI/CD Pipeline (GitHub Actions).
-
-Module 10: Streaming Inference (Apache Kafka Producer/Consumer).
-
-Module 11: Concept Drift Detection (Real-time statistical analysis).
-
-Module 12: Automated Traffic Simulation (Asyncio background tasks).
-
-🛠️ Tech Stack
-
-Language: Python 3.9, JavaScript (ES6+)
-
-ML Libraries: Scikit-Learn, Pandas, NumPy
-
-Infrastructure: Docker, Docker Compose
-
-Streaming: Apache Kafka, Zookeeper
-
-Monitoring: Prometheus, Grafana
-
-⚡ Quick Start
-
-Prerequisites
-
-Docker Desktop installed and running.
-
-Node.js installed (for local frontend dev).
-
-Installation
-
-Clone the repository:
-
-
-Start the Infrastructure (Backend, Kafka, Monitoring):
-
+```bash
 docker-compose up --build
+```
 
+### 3. Start the React Frontend
 
-Note: The Python container includes a "Self-Healing" mechanism and will wait for Kafka to be ready.
-
-Start the Frontend:
-
+```bash
 cd frontend
 npm install
 npm run dev
+```
 
+### Access Points
 
-🕒 Access Points
+- **React Dashboard:** `http://localhost:5173`
+- **FastAPI Swagger Docs:** `http://localhost:8000/docs`
+- **Prometheus:** `http://localhost:9090`
+- **Grafana (`admin`/`admin`):** `http://localhost:3000` (import `grafana_dashboard.json` from the repository root)
 
-React Dashboard: http://localhost:5173
+---
 
-Grafana (Login: admin/admin): http://localhost:3000
+## License
 
-FastAPI Docs: http://localhost:8000/docs
-
-Prometheus: http://localhost:9090
-
-📊 Monitoring & Dashboards
-
-To view the active metrics:
-
-Log into Grafana.
-
-Import the grafana_fixed.json file located in the monitoring/ folder.
-
-You will see real-time traffic splits (User vs. Automated) and Drift Scores.
-
-🛡️ License
-
-This project is licensed under the MIT License.
+MIT License.
